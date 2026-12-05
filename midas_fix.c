@@ -8,10 +8,10 @@
  *
  *   方案 A（手动）：insmod ghost_midas.ko target_base=0x... target_size=...
  *
- *   方案 B（自动）：默认自动遍历 modules 链表查找 oplus_bsp_midas，
- *                  读取其 module_core / core_size 作为地址范围。
- *                  若模块在 ghost_midas 之后才加载，可设置
- *                  auto_resolve=1，在首次拦截时重试解析。
+ *   方案 B（自动）：默认开启。通过 sprint_symbol() 将调用者地址解析为
+ *                  符号字符串，若以 "oplus_bsp_midas+" 开头则判定命中。
+ *                  此方案不依赖 modules 链表、__module_address 等
+ *                  未导出符号，兼容性更好。
  */
 
 #include <linux/module.h>
@@ -24,7 +24,7 @@
 #include <linux/refcount.h>
 #include <linux/atomic.h>
 #include <linux/ptrace.h>
-#include <linux/list.h>
+#include <linux/kallsyms.h> /* sprint_symbol */
 
 /* ------------------------------------------------------------------ */
 /* Ghost task                                                          */
@@ -43,7 +43,7 @@ static void init_ghost_task(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* 目标模块解析：手动参数 + 自动遍历 modules 链表                        */
+/* 目标模块识别：手动参数 + sprint_symbol 自动解析                      */
 /* ------------------------------------------------------------------ */
 
 static char target_module[MODULE_NAME_LEN] = "oplus_bsp_midas";
@@ -58,86 +58,34 @@ static unsigned long target_size;
 module_param(target_size, ulong, 0600);
 MODULE_PARM_DESC(target_size, "Manual size of target module (optional)");
 
-static bool auto_resolve;
-module_param(auto_resolve, bool, 0600);
-MODULE_PARM_DESC(auto_resolve,
-		 "Retry auto-resolution on first intercept if init-time lookup failed");
-
-/* 解析结果：均为 0 表示尚未解析成功 */
+/* 手动模式下的地址范围，自动模式下为 0 */
 static unsigned long target_start __read_mostly;
 static unsigned long target_end   __read_mostly;
 
-/*
- * 自动解析：在持有 preempt_disable()（或 module_mutex）的前提下，
- * 遍历 modules 链表，找到目标模块并读取其核心地址范围。
- *
- * modules 链表本身在内核中始终可访问，无需依赖 find_module 的导出状态。
- */
-static int auto_resolve_target(void)
-{
-	struct module *mod;
-	bool found = false;
-	unsigned long start = 0, size = 0;
-
-	preempt_disable();
-	list_for_each_entry_rcu(mod, &modules, list) {
-		if (mod->state == MODULE_STATE_UNFORMED)
-			continue;
-		if (strcmp(mod->name, target_module) != 0)
-			continue;
-
-		start = (unsigned long)mod->module_core;
-		size  = mod->core_size;
-		found = true;
-		break;
-	}
-	preempt_enable();
-
-	if (!found || !start || !size) {
-		pr_info("ghost_midas: auto-resolve failed for '%s' (not loaded?)\n",
-			target_module);
-		return -ENOENT;
-	}
-
-	WRITE_ONCE(target_start, start);
-	WRITE_ONCE(target_end, start + size);
-	pr_info("ghost_midas: auto-resolved '%s' [%#lx - %#lx]\n",
-		target_module, target_start, target_end);
-	return 0;
-}
-
-/*
- * 统一的解析入口：
- *   1. 若用户通过参数手动提供了 base/size，直接使用，不自动查找。
- *   2. 否则尝试自动遍历 modules 链表。
- */
-static int resolve_target(void)
-{
-	/* 方案 A：手动参数优先 */
-	if (target_base && target_size) {
-		WRITE_ONCE(target_start, target_base);
-		WRITE_ONCE(target_end, target_base + target_size);
-		pr_info("ghost_midas: using manual range [%#lx - %#lx]\n",
-			target_start, target_end);
-		return 0;
-	}
-	if (target_base || target_size) {
-		pr_warn("ghost_midas: target_base and target_size must both be set; "
-			"falling back to auto-resolve\n");
-	}
-
-	/* 方案 B：自动遍历 modules */
-	return auto_resolve_target();
-}
-
 static bool caller_is_target(unsigned long caller_ip)
 {
+	/* 方案 A：手动模式优先 */
 	unsigned long start = READ_ONCE(target_start);
 	unsigned long end   = READ_ONCE(target_end);
+	if (start && end)
+		return (caller_ip >= start && caller_ip < end);
 
-	if (!start || !end)
-		return false;
-	return (caller_ip >= start && caller_ip < end);
+	/* 方案 B：自动模式，使用 sprint_symbol 解析符号名 */
+	{
+		char sym[128];
+		int len = sprint_symbol(sym, caller_ip);
+		if (len <= 0)
+			return false;
+
+		/* sprint_symbol 输出格式形如 "oplus_bsp_midas+0x1a4/0x2f0" */
+		if (strncmp(sym, target_module, strlen(target_module)) == 0 &&
+		    sym[strlen(target_module)] == '+') {
+			if (READ_ONCE(debug))
+				pr_info("ghost_midas: auto-match by symbol: %s\n", sym);
+			return true;
+		}
+	}
+	return false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -162,7 +110,6 @@ struct ghost_data {
 static int ghost_entry_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct ghost_data *data = (struct ghost_data *)ri->data;
-
 	data->vnr = (pid_t)regs_get_kernel_argument(regs, 0);
 	return 0;
 }
@@ -178,15 +125,6 @@ static int ghost_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs
 		return 0;
 
 	atomic64_inc(&intercepted_cnt);
-
-	/*
-	 * 如果目标范围尚未解析，且用户开启了 auto_resolve，
-	 * 在首次拦截时重试一次（目标模块可能晚于 ghost_midas 加载）。
-	 */
-	if (!READ_ONCE(target_start) && READ_ONCE(auto_resolve)) {
-		if (resolve_target() != 0)
-			return 0; /* 仍解析失败，保持静默 */
-	}
 
 	if (!caller_is_target(caller_ip))
 		return 0;
@@ -229,11 +167,16 @@ static int __init ghost_midas_init(void)
 
 	init_ghost_task();
 
-	/*
-	 * 先解析目标范围。即使解析失败，kretprobe 仍然安装；
-	 * 若 auto_resolve=1，后续拦截会重试。
-	 */
-	resolve_target();
+	/* 手动模式：若提供了 base 和 size，则直接使用 */
+	if (target_base && target_size) {
+		WRITE_ONCE(target_start, target_base);
+		WRITE_ONCE(target_end, target_base + target_size);
+		pr_info("ghost_midas: using manual range [%#lx - %#lx]\n",
+			target_start, target_end);
+	} else if (target_base || target_size) {
+		pr_warn("ghost_midas: target_base and target_size must both be set; "
+			"falling back to auto-detect\n");
+	}
 
 	ret = register_kretprobe(&ghost_krp);
 	if (ret < 0) {
@@ -245,9 +188,10 @@ static int __init ghost_midas_init(void)
 	smp_store_release(&ghost_ready, true);
 
 	pr_info("ghost_midas: installed on find_task_by_vpid "
-		"(target=%s range=[%#lx-%#lx] debug=%d auto_resolve=%d)\n",
-		target_module, READ_ONCE(target_start), READ_ONCE(target_end),
-		READ_ONCE(debug), READ_ONCE(auto_resolve));
+		"(target=%s mode=%s debug=%d)\n",
+		target_module,
+		(target_start ? "manual" : "auto"),
+		READ_ONCE(debug));
 
 	return 0;
 }
@@ -255,7 +199,6 @@ static int __init ghost_midas_init(void)
 static void __exit ghost_midas_exit(void)
 {
 	unregister_kretprobe(&ghost_krp);
-
 	pr_info("ghost_midas: removed. stats: intercepted=%lld replaced=%lld "
 		"nmissed=%lu\n",
 		atomic64_read(&intercepted_cnt),
