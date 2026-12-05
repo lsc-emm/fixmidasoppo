@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * midas_fix.c - Return ghost task for oplus_bsp_midas on NULL PID lookup
+ * midas_fix.c - Fallback PID lookup to init_pid_ns for oplus_bsp_midas
  *
- * Linux 5.10 (arm64 / x86_64)
+ * 必须在内核命名空间补丁模块（如 _patchHarmony / droid_lkm）之后加载，
+ * 确保本模块的 kretprobe 能最后执行，覆盖其返回结果。
  *
- * 用 find_module() 定位目标模块的核心地址范围（mod->core_layout），
- * 比 sprint_symbol() 可靠——后者在裁剪过 kallsyms 的厂商内核上
- * 可能返回原始地址而非 "module+offset" 字符串。
+ * 修复逻辑：hook find_task_by_vpid 的返回。若结果为 NULL（因当前进程
+ * 处于子 PID namespace），则回退到 init_pid_ns 中再查一次。
  */
 
 #include <linux/module.h>
@@ -14,197 +14,86 @@
 #include <linux/kprobes.h>
 #include <linux/sched.h>
 #include <linux/pid.h>
-#include <linux/string.h>
-#include <linux/refcount.h>
-#include <linux/atomic.h>
 #include <linux/ptrace.h>
-
-/* ------------------------------------------------------------------ */
-/* Debug                                                               */
-/* ------------------------------------------------------------------ */
+#include <linux/rcupdate.h>
 
 static bool debug __read_mostly = false;
 module_param(debug, bool, 0600);
-MODULE_PARM_DESC(debug, "Verbose logging on intercept");
+MODULE_PARM_DESC(debug, "Print fallback hits");
 
-/* ------------------------------------------------------------------ */
-/* Ghost task                                                          */
-/* ------------------------------------------------------------------ */
-
-static struct task_struct ghost_task;
-static bool ghost_ready __read_mostly = false;
-
-static void init_ghost_task(void)
-{
-	memcpy(&ghost_task, &init_task, sizeof(struct task_struct));
-	strscpy(ghost_task.comm, "ghost-task-sentinel", TASK_COMM_LEN);
-	ghost_task.pid  = -1;
-	ghost_task.tgid = -1;
-	refcount_set(&ghost_task.usage, 1000);
-}
-
-/* ------------------------------------------------------------------ */
-/* Target module address range                                         */
-/* ------------------------------------------------------------------ */
-
-static char target_module[MODULE_NAME_LEN] = "oplus_bsp_midas";
-module_param_string(target_module, target_module, sizeof(target_module), 0600);
-MODULE_PARM_DESC(target_module, "Target module name (default: oplus_bsp_midas)");
-
-static unsigned long target_base __read_mostly;
-static unsigned long target_end  __read_mostly;
-
-/*
- * 用 find_module() 解析目标模块的核心代码段范围。
- * find_module() 内部加 module_mutex，返回值在本函数内使用是安全的
- * （oplus_bsp_midas 是长期加载的厂商模块，init 期间不会并发卸载）。
- */
-static int resolve_target_range(void)
-{
-	struct module *mod;
-	unsigned long base = 0, size = 0;
-
-	mod = find_module(target_module);
-	if (mod && mod->core_layout.base) {
-		base = (unsigned long)mod->core_layout.base;
-		size = mod->core_layout.size;
-	}
-
-	if (!base || !size) {
-		pr_info("midas_fix: '%s' not found at init\n", target_module);
-		return -ENOENT;
-	}
-
-	WRITE_ONCE(target_base, base);
-	WRITE_ONCE(target_end,  base + size);
-	pr_info("midas_fix: resolved '%s' [%#lx - %#lx]\n",
-		target_module, base, base + size);
-	return 0;
-}
-
-static bool caller_is_target(unsigned long ip)
-{
-	unsigned long base = READ_ONCE(target_base);
-	unsigned long end  = READ_ONCE(target_end);
-
-	if (!base || !end)
-		return false;
-	return (ip >= base && ip < end);
-}
-
-/* ------------------------------------------------------------------ */
-/* kretprobe                                                           */
-/* ------------------------------------------------------------------ */
-
-struct midas_data {
+struct fix_data {
 	pid_t vnr;
 };
 
-static int entry_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+static int fix_entry_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	struct midas_data *d = (struct midas_data *)ri->data;
+	struct fix_data *d = (struct fix_data *)ri->data;
 
 	d->vnr = (pid_t)regs_get_kernel_argument(regs, 0);
 	return 0;
 }
 
-static int common_ret_handler(struct kretprobe_instance *ri,
-			      struct pt_regs *regs, const char *tag)
+static int fix_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	struct midas_data *d = (struct midas_data *)ri->data;
+	struct fix_data *d = (struct fix_data *)ri->data;
 	struct task_struct *ret = (struct task_struct *)regs_return_value(regs);
-	unsigned long caller = (unsigned long)ri->ret_addr;
+	struct task_struct *fallback;
 
-	/* 只关心 NULL 返回 */
+	/* 正常找到任务，不干预 */
 	if (ret)
 		return 0;
 
-	/* 延迟解析：init 时目标模块尚未加载时，首次拦截再试一次 */
-	if (!READ_ONCE(target_base)) {
-		if (resolve_target_range() != 0)
-			return 0;
-	}
+	/*
+	 * 在 init_pid_ns 中重试。
+	 * find_task_by_pid_ns 内部走 IDR 查找，是原子操作，
+	 * 可以在 kretprobe 上下文中配合 rcu_read_lock 安全使用。
+	 */
+	rcu_read_lock();
+	fallback = find_task_by_pid_ns(d->vnr, &init_pid_ns);
+	rcu_read_unlock();
 
-	if (!caller_is_target(caller))
+	if (!fallback)
 		return 0;
 
-	if (!smp_load_acquire(&ghost_ready))
-		return 0;
-
-	regs_set_return_value(regs, (unsigned long)&ghost_task);
+	regs_set_return_value(regs, (unsigned long)fallback);
 
 	if (READ_ONCE(debug))
-		pr_info("midas_fix: %s INTERCEPT pid=%d caller=%pS\n",
-			tag, d->vnr, (void *)caller);
+		pr_info("midas_fix: fallback pid=%d -> %s\n",
+			d->vnr, fallback->comm);
 
 	return 0;
 }
 
-static int vpid_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	return common_ret_handler(ri, regs, "vpid");
-}
-
-static int get_vpid_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	return common_ret_handler(ri, regs, "get_vpid");
-}
-
-static struct kretprobe krp_vpid = {
+static struct kretprobe fix_krp = {
 	.kp.symbol_name = "find_task_by_vpid",
-	.entry_handler  = entry_handler,
-	.handler        = vpid_ret_handler,
-	.data_size      = sizeof(struct midas_data),
+	.entry_handler  = fix_entry_handler,
+	.handler        = fix_ret_handler,
+	.data_size      = sizeof(struct fix_data),
 	.maxactive      = 1024,
 };
-
-static struct kretprobe krp_get_vpid = {
-	.kp.symbol_name = "find_get_task_by_vpid",
-	.entry_handler  = entry_handler,
-	.handler        = get_vpid_ret_handler,
-	.data_size      = sizeof(struct midas_data),
-	.maxactive      = 1024,
-};
-
-/* ------------------------------------------------------------------ */
-/* Init / exit                                                         */
-/* ------------------------------------------------------------------ */
 
 static int __init midas_fix_init(void)
 {
 	int ret;
 
-	init_ghost_task();
-	resolve_target_range();
-
-	ret = register_kretprobe(&krp_vpid);
+	ret = register_kretprobe(&fix_krp);
 	if (ret < 0) {
 		pr_err("midas_fix: register find_task_by_vpid failed: %d\n", ret);
 		return ret;
 	}
 
-	ret = register_kretprobe(&krp_get_vpid);
-	if (ret < 0) {
-		pr_err("midas_fix: register find_get_task_by_vpid failed: %d\n", ret);
-		unregister_kretprobe(&krp_vpid);
-		return ret;
-	}
-
-	smp_store_release(&ghost_ready, true);
-	pr_info("midas_fix: installed (target=%s debug=%d)\n",
-		target_module, READ_ONCE(debug));
+	pr_info("midas_fix: installed (debug=%d)\n", READ_ONCE(debug));
 	return 0;
 }
 
 static void __exit midas_fix_exit(void)
 {
-	unregister_kretprobe(&krp_get_vpid);
-	unregister_kretprobe(&krp_vpid);
-	pr_info("midas_fix: removed\n");
+	unregister_kretprobe(&fix_krp);
+	pr_info("midas_fix: removed, nmissed=%lu\n", fix_krp.nmissed);
 }
 
 module_init(midas_fix_init);
 module_exit(midas_fix_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Ghost task for target module on NULL PID lookup (Linux 5.10)");
+MODULE_DESCRIPTION("一些树外模块导致的问题解决");
