@@ -6,7 +6,7 @@
  *
  * 两种识别调用者的方案（可共存，手动参数优先）：
  *
- *   方案 A（手动）：insmod ghost_midas.ko target_base=0x... target_size=...
+ *   方案 A（手动）：insmod midas_fix.ko target_base=0x... target_size=...
  *
  *   方案 B（自动）：默认开启。通过 sprint_symbol() 将调用者地址解析为
  *                  符号字符串，若以 "oplus_bsp_midas+" 开头则判定命中。
@@ -25,6 +25,17 @@
 #include <linux/atomic.h>
 #include <linux/ptrace.h>
 #include <linux/kallsyms.h> /* sprint_symbol */
+
+/* ------------------------------------------------------------------ */
+/* Debug switch & statistics（提前声明，供后续函数使用）                */
+/* ------------------------------------------------------------------ */
+
+static bool debug __read_mostly = false;
+module_param(debug, bool, 0600);
+MODULE_PARM_DESC(debug, "Verbose logging when an intercept hits (root only)");
+
+static atomic64_t intercepted_cnt = ATOMIC64_INIT(0);
+static atomic64_t replaced_cnt    = ATOMIC64_INIT(0);
 
 /* ------------------------------------------------------------------ */
 /* Ghost task                                                          */
@@ -67,6 +78,7 @@ static bool caller_is_target(unsigned long caller_ip)
 	/* 方案 A：手动模式优先 */
 	unsigned long start = READ_ONCE(target_start);
 	unsigned long end   = READ_ONCE(target_end);
+
 	if (start && end)
 		return (caller_ip >= start && caller_ip < end);
 
@@ -74,49 +86,44 @@ static bool caller_is_target(unsigned long caller_ip)
 	{
 		char sym[128];
 		int len = sprint_symbol(sym, caller_ip);
+
 		if (len <= 0)
 			return false;
 
-		/* sprint_symbol 输出格式形如 "oplus_bsp_midas+0x1a4/0x2f0" */
+		/*
+		 * sprint_symbol 输出格式形如 "oplus_bsp_midas+0x1a4/0x2f0"
+		 * 检查前缀是否为目标模块名后跟 '+'
+		 */
 		if (strncmp(sym, target_module, strlen(target_module)) == 0 &&
 		    sym[strlen(target_module)] == '+') {
 			if (READ_ONCE(debug))
-				pr_info("ghost_midas: auto-match by symbol: %s\n", sym);
+				pr_info("midas_fix: auto-match by symbol: %s\n", sym);
 			return true;
 		}
 	}
+
 	return false;
 }
-
-/* ------------------------------------------------------------------ */
-/* Debug switch & statistics                                           */
-/* ------------------------------------------------------------------ */
-
-static bool debug __read_mostly = false;
-module_param(debug, bool, 0600);
-MODULE_PARM_DESC(debug, "Verbose logging when an intercept hits (root only)");
-
-static atomic64_t intercepted_cnt = ATOMIC64_INIT(0);
-static atomic64_t replaced_cnt    = ATOMIC64_INIT(0);
 
 /* ------------------------------------------------------------------ */
 /* kretprobe                                                           */
 /* ------------------------------------------------------------------ */
 
-struct ghost_data {
+struct midas_data {
 	pid_t vnr;
 };
 
-static int ghost_entry_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+static int midas_entry_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	struct ghost_data *data = (struct ghost_data *)ri->data;
+	struct midas_data *data = (struct midas_data *)ri->data;
+
 	data->vnr = (pid_t)regs_get_kernel_argument(regs, 0);
 	return 0;
 }
 
-static int ghost_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+static int midas_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	struct ghost_data *data = (struct ghost_data *)ri->data;
+	struct midas_data *data = (struct midas_data *)ri->data;
 	struct task_struct *ret = (struct task_struct *)regs_return_value(regs);
 	unsigned long caller_ip = (unsigned long)ri->ret_addr;
 
@@ -130,7 +137,7 @@ static int ghost_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs
 		return 0;
 
 	if (!smp_load_acquire(&ghost_ready)) {
-		pr_warn("ghost_midas: HIT target module pid=%d but ghost not ready\n",
+		pr_warn("midas_fix: HIT target module pid=%d but ghost not ready\n",
 			data->vnr);
 		return 0;
 	}
@@ -139,7 +146,7 @@ static int ghost_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs
 	atomic64_inc(&replaced_cnt);
 
 	if (READ_ONCE(debug)) {
-		pr_info("ghost_midas: INTERCEPT pid=%d caller=%pS "
+		pr_info("midas_fix: INTERCEPT pid=%d caller=%pS "
 			"-> ghost_task (comm=%s pid=%d tgid=%d usage=%d)\n",
 			data->vnr, (void *)caller_ip,
 			ghost_task.comm, ghost_task.pid, ghost_task.tgid,
@@ -149,11 +156,11 @@ static int ghost_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs
 	return 0;
 }
 
-static struct kretprobe ghost_krp = {
+static struct kretprobe midas_krp = {
 	.kp.symbol_name = "find_task_by_vpid",
-	.entry_handler  = ghost_entry_handler,
-	.handler        = ghost_ret_handler,
-	.data_size      = sizeof(struct ghost_data),
+	.entry_handler  = midas_entry_handler,
+	.handler        = midas_ret_handler,
+	.data_size      = sizeof(struct midas_data),
 	.maxactive      = 1024,
 };
 
@@ -161,7 +168,7 @@ static struct kretprobe ghost_krp = {
 /* Module init / exit                                                  */
 /* ------------------------------------------------------------------ */
 
-static int __init ghost_midas_init(void)
+static int __init midas_fix_init(void)
 {
 	int ret;
 
@@ -171,23 +178,23 @@ static int __init ghost_midas_init(void)
 	if (target_base && target_size) {
 		WRITE_ONCE(target_start, target_base);
 		WRITE_ONCE(target_end, target_base + target_size);
-		pr_info("ghost_midas: using manual range [%#lx - %#lx]\n",
+		pr_info("midas_fix: using manual range [%#lx - %#lx]\n",
 			target_start, target_end);
 	} else if (target_base || target_size) {
-		pr_warn("ghost_midas: target_base and target_size must both be set; "
+		pr_warn("midas_fix: target_base and target_size must both be set; "
 			"falling back to auto-detect\n");
 	}
 
-	ret = register_kretprobe(&ghost_krp);
+	ret = register_kretprobe(&midas_krp);
 	if (ret < 0) {
-		pr_err("ghost_midas: register_kretprobe(find_task_by_vpid) "
+		pr_err("midas_fix: register_kretprobe(find_task_by_vpid) "
 		       "failed: %d\n", ret);
 		return ret;
 	}
 
 	smp_store_release(&ghost_ready, true);
 
-	pr_info("ghost_midas: installed on find_task_by_vpid "
+	pr_info("midas_fix: installed on find_task_by_vpid "
 		"(target=%s mode=%s debug=%d)\n",
 		target_module,
 		(target_start ? "manual" : "auto"),
@@ -196,18 +203,19 @@ static int __init ghost_midas_init(void)
 	return 0;
 }
 
-static void __exit ghost_midas_exit(void)
+static void __exit midas_fix_exit(void)
 {
-	unregister_kretprobe(&ghost_krp);
-	pr_info("ghost_midas: removed. stats: intercepted=%lld replaced=%lld "
+	unregister_kretprobe(&midas_krp);
+
+	pr_info("midas_fix: removed. stats: intercepted=%lld replaced=%lld "
 		"nmissed=%lu\n",
 		atomic64_read(&intercepted_cnt),
 		atomic64_read(&replaced_cnt),
-		ghost_krp.nmissed);
+		midas_krp.nmissed);
 }
 
-module_init(ghost_midas_init);
-module_exit(ghost_midas_exit);
+module_init(midas_fix_init);
+module_exit(midas_fix_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Ghost task for target module on NULL find_task_by_vpid (Linux 5.10)");
