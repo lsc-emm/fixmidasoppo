@@ -1,8 +1,8 @@
-name: Build midas_fix.ko with DDK
+name: Build midas_fix.ko with DDK in other branch
 
 on:
   push:
-    branches: [ main ]
+    branches: [ fixmidasoppo1 ]
   workflow_dispatch:
     inputs:
       ddk_image:
