@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
-// midas_fix.c - Fix NULL deref in oplus_bsp_midas under PID namespaces
-// Target: Android GKI 5.10, no BTF, kprobe-based, high-load safe
+// midas_fix.c - 修复 oplus_bsp_midas 在 PID namespace 下的 NULL 解引用
+// Target: Android GKI 5.10, no BTF, kprobe-based, 符号缺失时走反汇编提取
 
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -18,34 +18,24 @@
 #include <linux/user_namespace.h>
 #include <linux/string.h>
 #include <linux/types.h>
+#include <linux/uaccess.h>
 
 #define LOG_TAG "midas_fix: "
 #define pr_fix(fmt, ...)     pr_info(LOG_TAG fmt, ##__VA_ARGS__)
 #define pr_fix_err(fmt, ...) pr_err(LOG_TAG fmt, ##__VA_ARGS__)
 
-/* =========================================================
- * !!! 重要 !!!
- * 以下结构体定义完全基于原模块调用代码反推。
- * 如果与原模块源码不一致，会导致内存损坏。
- * 必须从原模块源码或反汇编中确认以下字段：
- *   - struct entry.id[] 大小
- *   - struct entry.name[][] 大小
- *   - struct entry.time_in_state[] 大小
- *   - struct cpu_mmap_data.entrys[] 大小（ENTRY_MAX）
- *   - struct cpu_mmap_pool.buf[] 大小（POOL_BUF_MAX）
- *   - struct midas_priv_info 字段顺序
- * ========================================================= */
+/* ===== 从原模块调用代码反推的结构体定义（ABI 必须一致） ===== */
 #define TYPE_PROCESS   0
 #define TYPE_APP       1
 #define ID_UID         0
 #define ID_PID         1
 #define ID_TGID        2
-#define NAME_SLOTS     3          /* id/name 第二维大小 */
-#define ENTRY_MAX      64         /* cpu_mmap_data.entrys[] 大小 */
-#define POOL_BUF_MAX   8          /* cpu_mmap_pool.buf[] 大小 */
-#define TIME_STATE_MAX 4          /* time_in_state[] 大小 */
+#define NAME_SLOTS     3
+#define ENTRY_MAX      64
+#define POOL_BUF_MAX   8
+#define TIME_STATE_MAX 4
 #ifndef TASK_COMM_LEN
-#define TASK_COMM_LEN   16
+#define TASK_COMM_LEN  16
 #endif
 
 struct entry {
@@ -75,20 +65,35 @@ struct midas_priv_info {
 
 #define MMAP_CPU 0
 
-/* 原模块辅助函数（通过 kprobe 解析符号地址） */
+/* ===== 全局状态 ===== */
 static struct list_head *(*fn_get_user_list)(void);
 static spinlock_t       *(*fn_get_user_lock)(void);
-static void              (*fn_query_pid_name)(struct task_struct *p, char *buf);
+static void              (*fn_query_pid_name)(struct task_struct *, char *);
+
+static unsigned long extracted_list_addr;
+static unsigned long extracted_lock_addr;
+static bool use_extracted;
+
+static struct kprobe kp_body __used;
+static struct kprobe kp_jt __used;
+static bool hooked_body, hooked_jt;
 
 /* =========================================================
- * 符号解析：register_kprobe 内部调用 kallsyms_lookup_name，
- * 绕过 kptr_restrict 导致的 /proc/kallsyms 地址为 0 问题
+ * 辅助：安全读取内核内存
+ * ========================================================= */
+static inline int safe_read(void *dst, const void *src, size_t n)
+{
+    return copy_from_kernel_nofault(dst, src, n);
+}
+
+/* =========================================================
+ * 符号解析：register_kprobe 内部走 kallsyms_lookup_name，
+ * 绕过 /proc/kallsyms 地址被 kptr_restrict 清零的问题
  * ========================================================= */
 static unsigned long resolve_symbol(const char *name)
 {
     struct kprobe kp = { .symbol_name = name };
     unsigned long addr = 0;
-
     if (register_kprobe(&kp) == 0) {
         addr = (unsigned long)kp.addr;
         unregister_kprobe(&kp);
@@ -101,18 +106,86 @@ static unsigned long resolve_symbol_multi(const char **names, int n)
     int i;
     for (i = 0; i < n; i++) {
         unsigned long a = resolve_symbol(names[i]);
-        if (a)
-            return a;
+        if (a) return a;
     }
     return 0;
 }
 
 /* =========================================================
- * 安全实现：替换有缺陷的 update_entry_locked
- * 修复三处：
- *   (1) tgid==0 时不调用 find_task_by_vpid
- *   (2) strncpy 移入 RCU 临界区
- *   (3) task==NULL 时用 p->comm 兜底
+ * ARM64 指令解码：从函数体中提取 adrp+add 对
+ *   ADRP:  op=1 immlo(2) 10000 immhi(19) Rd(5)
+ *   ADD Xd, Xn, #imm12:  sf=1 op=0 S=0 100010 sh=0 imm12 Rn Rd
+ * ========================================================= */
+static int extract_adrp_add_pairs(unsigned long func_addr, int max_insns,
+                                  unsigned long *targets, int max_targets)
+{
+    u32 insn1, insn2;
+    u32 rd1, rd2, rn2;
+    s64 imm_adrp, imm_add;
+    unsigned long pc, base, target;
+    int i, n = 0;
+
+    for (i = 0; i < max_insns - 1 && n < max_targets; i++) {
+        pc = func_addr + (unsigned long)i * 4;
+        if (safe_read(&insn1, (void *)pc, 4)) break;
+        if (safe_read(&insn2, (void *)(pc + 4), 4)) break;
+
+        /* ADRP: bit31=1, bits[28:24]=10000 */
+        if ((insn1 & 0x9F000000) != 0x90000000) continue;
+
+        rd1 = insn1 & 0x1F;
+        imm_adrp = ((s64)((insn1 >> 5) & 0x7FFFF) << 2) |
+                   ((insn1 >> 29) & 0x3);
+        if (imm_adrp & (1LL << 20))
+            imm_adrp |= ~((1LL << 21) - 1);     /* 符号扩展到 64-bit */
+        base = (pc & ~0xFFFULL) + (imm_adrp << 12);
+
+        /* ADD Xd, Xn, #imm12（sf=1, op=0, S=0, sh=0） */
+        if ((insn2 & 0xFFC00000) != 0x91000000) continue;
+
+        rd2 = insn2 & 0x1F;
+        rn2 = (insn2 >> 5) & 0x1F;
+        if (rd2 != rd1 || rn2 != rd1) continue;
+
+        imm_add = (insn2 >> 10) & 0xFFF;
+        target  = base + imm_add;
+        targets[n++] = target;
+    }
+    return n;
+}
+
+/* =========================================================
+ * 验证一个地址是否为 struct list_head
+ *   空链表: next == prev == head
+ *   非空:   next->prev == head && prev->next == head
+ * ========================================================= */
+static bool validate_list_head(unsigned long addr)
+{
+    unsigned long next, prev, tmp;
+
+    if (!addr || (addr & 0x7)) return false;
+    if (safe_read(&next, (void *)addr, 8))       return false;
+    if (safe_read(&prev, (void *)(addr + 8), 8)) return false;
+
+    if (next == addr && prev == addr)
+        return true;                 /* 空链表，最强特征 */
+
+    if ((next & 0x7) || (prev & 0x7))
+        return false;
+    if (safe_read(&tmp, (void *)(next + 8), 8) || tmp != addr)
+        return false;
+    if (safe_read(&tmp, (void *)prev, 8) || tmp != addr)
+        return false;
+    return true;
+}
+
+static bool is_module_addr(unsigned long addr, unsigned long sample)
+{
+    return addr && ((addr >> 24) == (sample >> 24));
+}
+
+/* =========================================================
+ * 安全实现：完全等价于原 update_entry_locked，修三处缺陷
  * ========================================================= */
 static noinline void safe_update_entry_locked(uid_t uid, struct task_struct *p,
                                               u64 cputime, unsigned int state,
@@ -123,25 +196,19 @@ static noinline void safe_update_entry_locked(uid_t uid, struct task_struct *p,
     struct task_struct *task = NULL;
     int i;
 
-    if (!buf || !p)
-        return;
+    if (!buf || !p) return;
+    if (state >= TIME_STATE_MAX) return;
 
     id_cnt = buf->cnt;
-    if (id_cnt > ENTRY_MAX)
-        id_cnt = ENTRY_MAX;
-
-    if (state >= TIME_STATE_MAX)
-        return;
+    if (id_cnt > ENTRY_MAX) id_cnt = ENTRY_MAX;
 
     index = (type == TYPE_PROCESS) ? ID_PID : ID_UID;
     id    = (type == TYPE_PROCESS) ? task_pid_nr(p) : uid;
 
-    /* 尝试命中已有 entry */
     for (i = 0; i < id_cnt; i++) {
         if (buf->entrys[i].type == type &&
             buf->entrys[i].id[index] == id) {
-            if ((type == TYPE_PROCESS &&
-                 buf->entrys[i].id[ID_UID] == uid) ||
+            if ((type == TYPE_PROCESS && buf->entrys[i].id[ID_UID] == uid) ||
                 (type == TYPE_APP)) {
                 buf->entrys[i].time_in_state[state] +=
                     DIV_ROUND_CLOSEST(cputime, NSEC_PER_MSEC);
@@ -149,11 +216,8 @@ static noinline void safe_update_entry_locked(uid_t uid, struct task_struct *p,
             }
         }
     }
+    if (i >= ENTRY_MAX) return;
 
-    if (i >= ENTRY_MAX)
-        return;
-
-    /* 创建新 entry */
     buf->entrys[i].id[ID_UID] = uid;
     buf->entrys[i].type       = type;
 
@@ -161,22 +225,19 @@ static noinline void safe_update_entry_locked(uid_t uid, struct task_struct *p,
         buf->entrys[i].id[ID_PID]  = task_pid_nr(p);
         buf->entrys[i].id[ID_TGID] = task_tgid_nr(p);
 
-        /* 修复 ⑧：query_pid_name 不存在时手动填 p->comm */
         if (fn_query_pid_name) {
             fn_query_pid_name(p, buf->entrys[i].name[ID_PID]);
         } else {
-            strncpy(buf->entrys[i].name[ID_PID],
-                    p->comm, TASK_COMM_LEN - 1);
+            strncpy(buf->entrys[i].name[ID_PID], p->comm, TASK_COMM_LEN - 1);
             buf->entrys[i].name[ID_PID][TASK_COMM_LEN - 1] = '\0';
         }
 
-        /* 修复 (1)：兄弟 PID namespace 下 task_tgid_nr 返回 0，
-         *           find_task_by_vpid(0) 必然 NULL，直接跳过 */
+        /* 修复 1：兄弟 namespace 下 task_tgid_nr 返回 0，直接跳过 */
         if (buf->entrys[i].id[ID_TGID] != 0) {
             rcu_read_lock();
             task = find_task_by_vpid(buf->entrys[i].id[ID_TGID]);
             if (task) {
-                /* 修复 (2)：strncpy 在 RCU 临界区内完成 */
+                /* 修复 2：strncpy 在 RCU 临界区内 */
                 strncpy(buf->entrys[i].name[ID_TGID],
                         task->comm, TASK_COMM_LEN - 1);
                 buf->entrys[i].name[ID_TGID][TASK_COMM_LEN - 1] = '\0';
@@ -184,7 +245,7 @@ static noinline void safe_update_entry_locked(uid_t uid, struct task_struct *p,
             rcu_read_unlock();
         }
 
-        /* 修复 (3)：task 为空时用 p->comm 兜底 */
+        /* 修复 3：task == NULL 时用 p->comm 兜底 */
         if (!task) {
             strncpy(buf->entrys[i].name[ID_TGID],
                     p->comm, TASK_COMM_LEN - 1);
@@ -192,42 +253,49 @@ static noinline void safe_update_entry_locked(uid_t uid, struct task_struct *p,
         }
     }
 
-    /* 修复 ⑤：用回原三元运算，避免 min() 类型不匹配 */
     buf->entrys[i].time_in_state[state] +=
         DIV_ROUND_CLOSEST(cputime, NSEC_PER_MSEC);
     buf->cnt = ((id_cnt + 1) > ENTRY_MAX) ? ENTRY_MAX : (id_cnt + 1);
 }
 
-/* =========================================================
- * 安全实现：替换 midas_record_task_times
- * ========================================================= */
+static inline struct list_head *get_head(void)
+{
+    if (use_extracted)  return (struct list_head *)extracted_list_addr;
+    if (fn_get_user_list) return fn_get_user_list();
+    return NULL;
+}
+
+static inline spinlock_t *get_lock(void)
+{
+    if (use_extracted)  return (spinlock_t *)extracted_lock_addr;
+    if (fn_get_user_lock) return fn_get_user_lock();
+    return NULL;
+}
+
 static noinline void safe_midas_record_task_times(void *data, u64 cputime,
                                                   struct task_struct *p,
                                                   unsigned int state)
 {
     unsigned long flags, user_flags;
-    uid_t uid;
     struct midas_priv_info *info;
-    unsigned int avail;
     struct list_head *head;
     spinlock_t *user_lock;
     struct cpu_mmap_pool *pool;
+    uid_t uid;
+    unsigned int avail;
 
-    (void)data;   /* 修复 ⑥：抑制 unused-parameter 警告 */
+    (void)data;
+    if (!p) return;
 
-    if (!p || !fn_get_user_list || !fn_get_user_lock)
-        return;
+    head      = get_head();
+    user_lock = get_lock();
+    if (!head || !user_lock) return;
 
-    uid  = from_kuid_munged(current_user_ns(), task_uid(p));
-    head = fn_get_user_list();
-    user_lock = fn_get_user_lock();
-    if (!head || !user_lock)
-        return;
+    uid = from_kuid_munged(current_user_ns(), task_uid(p));
 
     spin_lock_irqsave(user_lock, user_flags);
     list_for_each_entry(info, head, list) {
-        if (!info)
-            continue;
+        if (!info) continue;
 
         spin_lock_irqsave(&info->lock, flags);
         if (info->removing || !info->mmap_addr || info->type != MMAP_CPU) {
@@ -235,7 +303,6 @@ static noinline void safe_midas_record_task_times(void *data, u64 cputime,
             continue;
         }
         avail = info->avail;
-        /* 修复 ⑨：越界保护，POOL_BUF_MAX 可调 */
         if (avail >= POOL_BUF_MAX) {
             spin_unlock_irqrestore(&info->lock, flags);
             continue;
@@ -257,8 +324,8 @@ static noinline void safe_midas_record_task_times(void *data, u64 cputime,
 }
 
 /* =========================================================
- * kprobe pre_handler：执行安全逻辑，跳过原函数
- * ARM64 ABI: x0=data, x1=cputime, x2=p, x3=state
+ * kprobe pre_handler：执行安全实现后跳过原函数
+ * ARM64 ABI: x0=data x1=cputime x2=p x3=state
  * ========================================================= */
 static int midas_pre_handler(struct kprobe *kp, struct pt_regs *regs)
 {
@@ -267,101 +334,116 @@ static int midas_pre_handler(struct kprobe *kp, struct pt_regs *regs)
         (u64)regs->regs[1],
         (struct task_struct *)regs->regs[2],
         (unsigned int)regs->regs[3]);
-
-    /* 跳过原函数：PC = LR (x30)
-     * 此时断点打在函数入口首指令，序言尚未执行，SP 与 LR 均为
-     * 调用者状态，直接返回等价于函数立即返回，栈平衡 */
-    regs->pc = regs->regs[30];
+    regs->pc = regs->regs[30];   /* 等价于函数立即返回 */
     return 1;
 }
 
-static struct kprobe kp_body __used = {
-    .symbol_name = "midas_record_task_times",
-    .pre_handler = midas_pre_handler,
-};
-
-static struct kprobe kp_jt __used = {
-    .symbol_name = "midas_record_task_times.cfi_jt",
-    .pre_handler = midas_pre_handler,
-};
-
-static bool hooked_body, hooked_jt;
-
 /* =========================================================
- * 模块初始化
+ * init：先符号，再反汇编
  * ========================================================= */
 static int __init midas_fix_init(void)
 {
-    const char *list_names[] = {
+    static const char *list_names[] = {
         "get_user_list", "oplus_get_user_list",
         "midas_get_user_list", "oplus_midas_get_user_list"
     };
-    const char *lock_names[] = {
+    static const char *lock_names[] = {
         "get_user_lock", "oplus_get_user_lock",
         "midas_get_user_lock", "oplus_midas_get_user_lock"
     };
-    const char *name_names[] = {
+    static const char *name_names[] = {
         "query_pid_name", "oplus_query_pid_name",
         "midas_query_pid_name", "oplus_midas_query_pid_name"
     };
+    unsigned long targets[16];
+    int n, i, j;
 
     pr_fix("loading...\n");
 
-    /* 1. 解析辅助函数 */
-    fn_get_user_list = (void *)resolve_symbol_multi(list_names, ARRAY_SIZE(list_names));
-    fn_get_user_lock = (void *)resolve_symbol_multi(lock_names, ARRAY_SIZE(lock_names));
-    fn_query_pid_name = (void *)resolve_symbol_multi(name_names, ARRAY_SIZE(name_names));
-
-    if (!fn_get_user_list || !fn_get_user_lock) {
-        pr_fix_err("aux symbols missing: list=%px lock=%px\n",
-                   fn_get_user_list, fn_get_user_lock);
+    /* 1. 先注册 body kprobe（后续反汇编需要 kp_body.addr） */
+    kp_body.symbol_name = "midas_record_task_times";
+    kp_body.pre_handler = midas_pre_handler;
+    if (register_kprobe(&kp_body) != 0) {
+        pr_fix_err("body kprobe failed, midas not loaded?\n");
         return -ENOENT;
     }
-    pr_fix("aux: list=%px lock=%px name=%px\n",
+    hooked_body = true;
+    pr_fix("body @ %px\n", kp_body.addr);
+
+    /* 2. 尝试符号解析 */
+    fn_get_user_list  = (void *)resolve_symbol_multi(list_names,
+                                                     ARRAY_SIZE(list_names));
+    fn_get_user_lock  = (void *)resolve_symbol_multi(lock_names,
+                                                     ARRAY_SIZE(lock_names));
+    fn_query_pid_name = (void *)resolve_symbol_multi(name_names,
+                                                     ARRAY_SIZE(name_names));
+    pr_fix("symbols: list=%px lock=%px name=%px\n",
            fn_get_user_list, fn_get_user_lock, fn_query_pid_name);
 
-    /* 2. 先 hook 函数本体（直接调用路径） */
-    if (register_kprobe(&kp_body) == 0) {
-        hooked_body = true;
-        pr_fix("hooked body @ %px\n", kp_body.addr);
-    } else {
-        pr_fix_err("body hook failed\n");
+    /* 3. 符号缺失 → 反汇编提取 */
+    if (!fn_get_user_list || !fn_get_user_lock) {
+        pr_fix("aux symbols missing, extracting via disassembly\n");
+
+        n = extract_adrp_add_pairs((unsigned long)kp_body.addr, 512,
+                                   targets, ARRAY_SIZE(targets));
+        pr_fix("adrp+add targets: %d\n", n);
+        for (i = 0; i < n; i++)
+            pr_fix("  [%d] %px\n", i, (void *)targets[i]);
+
+        /* 3a. 验证 list head */
+        for (i = 0; i < n; i++) {
+            if (validate_list_head(targets[i])) {
+                extracted_list_addr = targets[i];
+                pr_fix("list head @ %px\n", (void *)targets[i]);
+                break;
+            }
+        }
+
+        /* 3b. 剩下的模块内地址作为 lock */
+        if (extracted_list_addr) {
+            for (j = 0; j < n; j++) {
+                u32 tmp;
+                if (targets[j] == extracted_list_addr) continue;
+                if (!is_module_addr(targets[j],
+                                    (unsigned long)kp_body.addr)) continue;
+                if (safe_read(&tmp, (void *)targets[j], 4)) continue;
+                extracted_lock_addr = targets[j];
+                pr_fix("lock @ %px\n", (void *)targets[j]);
+                break;
+            }
+        }
+
+        if (!extracted_list_addr || !extracted_lock_addr) {
+            pr_fix_err("disassembly extraction failed "
+                       "(list=%d lock=%d)\n",
+                       !!extracted_list_addr, !!extracted_lock_addr);
+            unregister_kprobe(&kp_body);
+            hooked_body = false;
+            return -ENOENT;
+        }
+        use_extracted = true;
     }
 
-    /* 3. 尝试 hook .cfi_jt（间接调用路径）
-     *    注意：.cfi_jt 常与函数本体同地址，此时 register_kprobe
-     *    返回 -EINVAL，属正常情况，不视为错误 */
+    /* 4. 尝试 hook .cfi_jt（间接调用路径，常与 body 同地址） */
+    kp_jt.symbol_name = "midas_record_task_times.cfi_jt";
+    kp_jt.pre_handler = midas_pre_handler;
     if (register_kprobe(&kp_jt) == 0) {
         hooked_jt = true;
-        if (hooked_body && kp_jt.addr == kp_body.addr) {
-            pr_fix("cfi_jt same addr as body (%px), single hook covers both\n",
-                   kp_jt.addr);
-        } else {
-            pr_fix("hooked cfi_jt @ %px\n", kp_jt.addr);
-        }
-    } else if (hooked_body) {
-        pr_fix("cfi_jt hook skipped (may share addr with body)\n");
+        if (kp_jt.addr == kp_body.addr)
+            pr_fix("cfi_jt same as body, single hook covers both\n");
+        else
+            pr_fix("cfi_jt @ %px\n", kp_jt.addr);
     }
 
-    if (!hooked_body && !hooked_jt) {
-        pr_fix_err("no hook installed, aborting\n");
-        return -EIO;
-    }
-
-    pr_fix("loaded OK (body=%d jt=%d)\n", hooked_body, hooked_jt);
+    pr_fix("loaded OK (mode=%s)\n",
+           use_extracted ? "extracted" : "symbol");
     return 0;
 }
 
 static void __exit midas_fix_exit(void)
 {
-    if (hooked_jt) {
-        unregister_kprobe(&kp_jt);
-        hooked_jt = false;
-    }
-    if (hooked_body) {
-        unregister_kprobe(&kp_body);
-        hooked_body = false;
-    }
+    if (hooked_jt)   { unregister_kprobe(&kp_jt);   hooked_jt = false; }
+    if (hooked_body) { unregister_kprobe(&kp_body); hooked_body = false; }
     pr_fix("unloaded\n");
 }
 
