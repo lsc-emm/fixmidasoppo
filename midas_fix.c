@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0
-// midas_fix.c - 完整修复 oplus_bsp_midas 的两个独立崩溃
+// midas_fix.c - 完整修复 oplus_bsp_midas 的多个崩溃
 //
-// Bug 1（PID namespace）：update_or_create_entry_locked 里
-//   find_task_by_vpid() 在跨兄弟 PID namespace 时返回 NULL，
-//   随后 strncpy(task->comm) 解引用 NULL 导致 panic。
-//   修复：改用 p->group_leader->comm，完全绕过 namespace 翻译。
+// 崩溃 1：update_or_create_entry_locked 里 find_task_by_vpid 返回 NULL，
+//         strncpy(task->comm) 解引用 NULL 崩溃。
+// 崩溃 2：info->mmap_addr 被污染成 1/2，&pool->buf[avail] 传入后
+//         读 buf->cnt 访问非法地址崩溃。
 //
-// Bug 2（buf 污染）：info->mmap_addr 被污染成小值（如 2），
-//   导致 &pool->buf[avail] 传入 update_entry_locked 后
-//   读 buf->cnt 时访问非法地址 panic。
-//   修复：在入口处校验 buf 必须是合法内核地址。
+// 本版本双 hook：
+//   - midas_record_task_times 入口：检测 task_tgid_nr(p)==0 时跳过，
+//     覆盖 update_entry_locked 被内联到该函数的情况
+//   - update_or_create_entry_locked 入口：拦截 buf/type 非法值，
+//     覆盖独立调用路径
 //
 // 目标：Android GKI 5.10, ARM64, 无 BTF, 高负载稳定
 
@@ -59,28 +60,75 @@ struct cpu_mmap_data {
 };
 
 /* ===== 诊断计数器 ===== */
-static atomic64_t stat_calls       = ATOMIC64_INIT(0);
-static atomic64_t stat_bad_p       = ATOMIC64_INIT(0);
-static atomic64_t stat_bad_buf     = ATOMIC64_INIT(0);
-static atomic64_t stat_bad_type    = ATOMIC64_INIT(0);
-static atomic64_t stat_bad_state   = ATOMIC64_INIT(0);
-static atomic64_t stat_null_leader = ATOMIC64_INIT(0);
+static atomic64_t stat_record_calls   = ATOMIC64_INIT(0);
+static atomic64_t stat_skip_null_p    = ATOMIC64_INIT(0);
+static atomic64_t stat_skip_bad_p     = ATOMIC64_INIT(0);
+static atomic64_t stat_skip_ns        = ATOMIC64_INIT(0);  /* 跨 ns，跳过 */
+static atomic64_t stat_update_calls   = ATOMIC64_INIT(0);
+static atomic64_t stat_bad_buf        = ATOMIC64_INIT(0);
+static atomic64_t stat_bad_type       = ATOMIC64_INIT(0);
+static atomic64_t stat_bad_state      = ATOMIC64_INIT(0);
+static atomic64_t stat_null_leader    = ATOMIC64_INIT(0);
 static unsigned long first_bad_buf_addr;
 static unsigned int  first_bad_type_val;
 
-/*
- * 内核地址校验。
- * ARM64 内核地址空间起始 >= 0xffff000000000000（39-bit VA 为 0xffffff8000000000）。
- * 用 0xffff000000000000 作阈值：对 39/48-bit VA 两种配置都正确，
- * 用户态地址（0x2、0xbf6b3ff0 等）必然被拒绝。
- */
+/* 内核地址校验：ARM64 内核地址 >= 0xffff000000000000 */
 static inline bool is_valid_kernel_ptr(unsigned long addr)
 {
     return addr >= 0xffff000000000000UL;
 }
 
 /* =========================================================
- * 安全实现：完全接管 update_or_create_entry_locked
+ * [Hook 1] midas_record_task_times 入口：检测 namespace 危险时跳过
+ *
+ * 原函数逻辑（关键路径）：
+ *   tgid = task_tgid_nr(p);                      // 相对 current ns
+ *   task = find_task_by_vpid(tgid);              // tgid==0 时返回 NULL
+ *   strncpy(name[TGID], task->comm, 16);         // NULL->comm 崩溃
+ *
+ * 我们的判断：tgid==0 时跳过整个函数，丢一次 tick 统计，不崩。
+ * ========================================================= */
+static int record_pre_handler(struct kprobe *kp, struct pt_regs *regs)
+{
+    struct task_struct *p = (struct task_struct *)regs->regs[2];
+    pid_t tgid;
+
+    atomic64_inc(&stat_record_calls);
+
+    /* p 必须非空且是合法内核指针 */
+    if (!p) {
+        atomic64_inc(&stat_skip_null_p);
+        regs->pc = regs->regs[30];   /* 跳过原函数 */
+        return 1;
+    }
+    if (!is_valid_kernel_ptr((unsigned long)p)) {
+        atomic64_inc(&stat_skip_bad_p);
+        regs->pc = regs->regs[30];
+        return 1;
+    }
+
+    /*
+     * 关键检测：task_tgid_nr(p) 返回 p 的 tgid 相对 current 的
+     * active pid namespace 的编号。p 与 current 属于兄弟 namespace
+     * 时，pid_nr_ns 找不到匹配的 upid->ns，返回 0。
+     * 随后原函数 find_task_by_vpid(0) 必返回 NULL，strncpy 崩溃。
+     *
+     * 在 hardirq 上下文读 task_struct/pid 结构是安全的（只读、不睡眠）。
+     */
+    tgid = task_tgid_nr(p);
+    if (tgid == 0) {
+        atomic64_inc(&stat_skip_ns);
+        regs->pc = regs->regs[30];
+        return 1;
+    }
+
+    /* 安全，让原函数正常执行 */
+    return 0;
+}
+
+/* =========================================================
+ * [Hook 2] update_or_create_entry_locked 入口：拦截 buf/type 非法
+ * 覆盖未被内联的独立调用路径
  * ========================================================= */
 static noinline void safe_update_entry_locked(
     uid_t uid, struct task_struct *p, u64 cputime,
@@ -91,50 +139,32 @@ static noinline void safe_update_entry_locked(
     struct task_struct *leader;
     int i;
 
-    atomic64_inc(&stat_calls);
-
-    /*
-     * barrier() 是 linux/compiler.h 里的无参宏：
-     *   #define barrier() __asm__ __volatile__("": : :"memory")
-     * 阻止编译器跨此点重排/消除后续检查。
-     */
+    atomic64_inc(&stat_update_calls);
     barrier();
 
-    /* ---- 第 1 层：p 非空 ---- */
-    if (!p) {
-        atomic64_inc(&stat_bad_p);
-        return;
-    }
+    if (!p) return;
 
-    /* ---- 第 2 层：buf 必须是合法内核地址 ---- */
     if (!is_valid_kernel_ptr(buf_addr)) {
         atomic64_inc(&stat_bad_buf);
         if (!READ_ONCE(first_bad_buf_addr))
             WRITE_ONCE(first_bad_buf_addr, buf_addr);
-        pr_err_ratelimited(LOG_TAG "bad buf=%lx uid=%u type=%u\n",
-                           buf_addr, uid, type);
         return;
     }
 
-    /* ---- 第 3 层：type 必须是 0 或 1 ---- */
     if (type > TYPE_APP) {
         atomic64_inc(&stat_bad_type);
         if (!READ_ONCE(first_bad_type_val))
             WRITE_ONCE(first_bad_type_val, type);
-        pr_err_ratelimited(LOG_TAG "bad type=%x uid=%u\n",
-                           type, uid);
         return;
     }
 
-    /* ---- 第 4 层：state 必须在范围内 ---- */
     if (state >= TIME_STATE_MAX) {
         atomic64_inc(&stat_bad_state);
         return;
     }
 
-    barrier();   /* 以下 buf 已可信 */
+    barrier();
 
-    /* ===== 以下为原 update_entry_locked 逻辑 ===== */
     id_cnt = buf->cnt;
     if (id_cnt > ENTRY_MAX)
         id_cnt = ENTRY_MAX;
@@ -142,7 +172,6 @@ static noinline void safe_update_entry_locked(
     index = (type == TYPE_PROCESS) ? ID_PID : ID_UID;
     id    = (type == TYPE_PROCESS) ? task_pid_nr(p) : uid;
 
-    /* 命中已有 entry */
     for (i = 0; i < id_cnt; i++) {
         if (buf->entrys[i].type == type &&
             buf->entrys[i].id[index] == id) {
@@ -158,7 +187,6 @@ static noinline void safe_update_entry_locked(
     if (i >= ENTRY_MAX)
         return;
 
-    /* 创建新 entry */
     buf->entrys[i].id[ID_UID] = uid;
     buf->entrys[i].type       = type;
 
@@ -169,13 +197,7 @@ static noinline void safe_update_entry_locked(
         strncpy(buf->entrys[i].name[ID_PID], p->comm, TASK_COMM_LEN - 1);
         buf->entrys[i].name[ID_PID][TASK_COMM_LEN - 1] = '\0';
 
-        /*
-         * TGID 名字（核心修复）：
-         * 原逻辑 find_task_by_vpid(tgid) 在跨兄弟 namespace 时返回 NULL，
-         * strncpy(name, task->comm) 解引用 NULL 崩溃。
-         * 修复：tgid 的 comm 就是进程组 leader 的 comm，
-         *       直接沿 p->group_leader 拿。
-         */
+        /* 用 group_leader 拿进程组名，彻底绕过 find_task_by_vpid */
         rcu_read_lock();
         leader = rcu_dereference(p->group_leader);
         if (leader) {
@@ -196,11 +218,7 @@ static noinline void safe_update_entry_locked(
     buf->cnt = ((id_cnt + 1) > ENTRY_MAX) ? ENTRY_MAX : (id_cnt + 1);
 }
 
-/* =========================================================
- * kprobe pre_handler：接管原函数
- * ARM64 ABI: x0=uid x1=p x2=cputime x3=state x4=buf x5=type
- * ========================================================= */
-static int midas_pre_handler(struct kprobe *kp, struct pt_regs *regs)
+static int update_pre_handler(struct kprobe *kp, struct pt_regs *regs)
 {
     safe_update_entry_locked(
         (uid_t)regs->regs[0],
@@ -210,55 +228,80 @@ static int midas_pre_handler(struct kprobe *kp, struct pt_regs *regs)
         (struct cpu_mmap_data *)regs->regs[4],
         (unsigned int)regs->regs[5]);
 
-    /* 跳过原函数：断点在入口首指令，序言未执行，PC=LR 等价于立即返回 */
     regs->pc = regs->regs[30];
     return 1;
 }
 
+/* ===== kprobe 实例 ===== */
+static struct kprobe kp_record __used;
 static struct kprobe kp_update __used;
-static bool hooked;
+static bool hooked_record, hooked_update;
 
+/* =========================================================
+ * 模块初始化
+ * ========================================================= */
 static int __init midas_fix_init(void)
 {
-    static const char *names[] = {
-        "update_or_create_entry_locked",
-        "update_entry_locked",
-    };
-    int i;
-
     pr_fix("loading...\n");
 
-    for (i = 0; i < ARRAY_SIZE(names); i++) {
-        kp_update.symbol_name = names[i];
-        kp_update.pre_handler = midas_pre_handler;
-        if (register_kprobe(&kp_update) == 0) {
-            hooked = true;
-            pr_fix("hooked %s @ %px\n", names[i], kp_update.addr);
-            break;
-        }
-    }
-
-    if (!hooked) {
-        pr_fix_err("target not found\n");
-        pr_fix_err("run: grep -i update_ /proc/kallsyms | grep -i midas\n");
+    /* 1. hook midas_record_task_times（最上游，必须成功） */
+    kp_record.symbol_name = "midas_record_task_times";
+    kp_record.pre_handler = record_pre_handler;
+    if (register_kprobe(&kp_record) == 0) {
+        hooked_record = true;
+        pr_fix("hooked midas_record_task_times @ %px\n",
+               kp_record.addr);
+    } else {
+        pr_fix_err("midas_record_task_times hook failed, aborting\n");
         return -ENOENT;
     }
 
-    pr_fix("loaded OK\n");
+    /* 2. 尝试 hook update_or_create_entry_locked（兜底，可失败） */
+    {
+        static const char *names[] = {
+            "update_or_create_entry_locked",
+            "update_entry_locked",
+        };
+        int i;
+        for (i = 0; i < ARRAY_SIZE(names); i++) {
+            kp_update.symbol_name = names[i];
+            kp_update.pre_handler = update_pre_handler;
+            if (register_kprobe(&kp_update) == 0) {
+                hooked_update = true;
+                pr_fix("hooked %s @ %px\n",
+                       names[i], kp_update.addr);
+                break;
+            }
+        }
+        if (!hooked_update)
+            pr_fix("update_entry_locked hook skipped "
+                   "(may be inlined into record)\n");
+    }
+
+    pr_fix("loaded OK (record=%d update=%d)\n",
+           hooked_record, hooked_update);
     return 0;
 }
 
 static void __exit midas_fix_exit(void)
 {
-    if (hooked) {
+    if (hooked_update) {
         unregister_kprobe(&kp_update);
-        hooked = false;
+        hooked_update = false;
+    }
+    if (hooked_record) {
+        unregister_kprobe(&kp_record);
+        hooked_record = false;
     }
 
-    pr_fix("stats: calls=%lld bad_p=%lld bad_buf=%lld bad_type=%lld "
+    pr_fix("stats: record_calls=%lld skip_null_p=%lld skip_bad_p=%lld "
+           "skip_ns=%lld update_calls=%lld bad_buf=%lld bad_type=%lld "
            "bad_state=%lld null_leader=%lld\n",
-           (long long)atomic64_read(&stat_calls),
-           (long long)atomic64_read(&stat_bad_p),
+           (long long)atomic64_read(&stat_record_calls),
+           (long long)atomic64_read(&stat_skip_null_p),
+           (long long)atomic64_read(&stat_skip_bad_p),
+           (long long)atomic64_read(&stat_skip_ns),
+           (long long)atomic64_read(&stat_update_calls),
            (long long)atomic64_read(&stat_bad_buf),
            (long long)atomic64_read(&stat_bad_type),
            (long long)atomic64_read(&stat_bad_state),
@@ -275,5 +318,5 @@ static void __exit midas_fix_exit(void)
 module_init(midas_fix_init);
 module_exit(midas_fix_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Fix NULL deref in oplus_bsp_midas (buf + namespace)");
+MODULE_DESCRIPTION("Fix NULL deref in oplus_bsp_midas (namespace + buf)");
 MODULE_SOFTDEP("pre: oplus_bsp_midas");
