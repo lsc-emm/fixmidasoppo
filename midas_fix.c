@@ -11,7 +11,6 @@
 //   读 buf->cnt 时访问非法地址 panic。
 //   修复：在入口处校验 buf 必须是合法内核地址。
 //
-// 额外防御：type 必须是 0/1，state 必须在范围内，p 非空。
 // 目标：Android GKI 5.10, ARM64, 无 BTF, 高负载稳定
 
 #include <linux/module.h>
@@ -28,6 +27,7 @@
 #include <linux/string.h>
 #include <linux/rcupdate.h>
 #include <linux/atomic.h>
+#include <linux/compiler.h>
 
 #define LOG_TAG "midas_fix: "
 #define pr_fix(fmt, ...)     pr_info(LOG_TAG fmt, ##__VA_ARGS__)
@@ -59,46 +59,28 @@ struct cpu_mmap_data {
 };
 
 /* ===== 诊断计数器 ===== */
-static atomic64_t stat_calls      = ATOMIC64_INIT(0);
-static atomic64_t stat_bad_p      = ATOMIC64_INIT(0);
-static atomic64_t stat_bad_buf    = ATOMIC64_INIT(0);
-static atomic64_t stat_bad_type   = ATOMIC64_INIT(0);
-static atomic64_t stat_bad_state  = ATOMIC64_INIT(0);
-static atomic64_t stat_null_leader= ATOMIC64_INIT(0);
+static atomic64_t stat_calls       = ATOMIC64_INIT(0);
+static atomic64_t stat_bad_p       = ATOMIC64_INIT(0);
+static atomic64_t stat_bad_buf     = ATOMIC64_INIT(0);
+static atomic64_t stat_bad_type    = ATOMIC64_INIT(0);
+static atomic64_t stat_bad_state   = ATOMIC64_INIT(0);
+static atomic64_t stat_null_leader = ATOMIC64_INIT(0);
 static unsigned long first_bad_buf_addr;
 static unsigned int  first_bad_type_val;
 
 /*
- * 防优化屏障：确保前后的内存/计算不会被编译器重排或消除。
- * ARM64 上就是一条空 asm + memory clobber，零运行时开销。
- */
-static inline void barrier_data(void)
-{
-    asm volatile("" ::: "memory");
-}
-
-/*
  * 内核地址校验。
- * ARM64 39-bit VA: 用户空间 [0, 0x0000008000000000)，内核 [0xffffff8000000000, ...)
- * ARM64 48-bit VA: 用户空间 [0, 0x0001000000000000)，内核 [0xffff000000000000, ...)
- * 用 0xffff000000000000 作为阈值对两种配置都安全（比 39-bit 的阈值更严格，
- * 但 0xffffff8000000000 > 0xffff000000000000 恒成立，不会误判合法内核地址）。
+ * ARM64 内核地址空间起始 >= 0xffff000000000000（39-bit VA 为 0xffffff8000000000）。
+ * 用 0xffff000000000000 作阈值：对 39/48-bit VA 两种配置都正确，
+ * 用户态地址（0x2、0xbf6b3ff0 等）必然被拒绝。
  */
 static inline bool is_valid_kernel_ptr(unsigned long addr)
 {
-    /* 高于内核起始地址，且 8 字节对齐（结构体必须对齐） */
     return addr >= 0xffff000000000000UL;
 }
 
 /* =========================================================
  * 安全实现：完全接管 update_or_create_entry_locked
- *
- * 进入条件（全部满足才继续）：
- *   p != NULL
- *   buf 是合法内核地址
- *   type ∈ {0, 1}
- *   state < TIME_STATE_MAX
- * 任一不满足：安全返回，不 panic，只丢一次 tick 的统计
  * ========================================================= */
 static noinline void safe_update_entry_locked(
     uid_t uid, struct task_struct *p, u64 cputime,
@@ -110,7 +92,13 @@ static noinline void safe_update_entry_locked(
     int i;
 
     atomic64_inc(&stat_calls);
-    barrier_data();   /* 防止下列检查被编译器"证明冗余"后删除 */
+
+    /*
+     * barrier() 是 linux/compiler.h 里的无参宏：
+     *   #define barrier() __asm__ __volatile__("": : :"memory")
+     * 阻止编译器跨此点重排/消除后续检查。
+     */
+    barrier();
 
     /* ---- 第 1 层：p 非空 ---- */
     if (!p) {
@@ -144,7 +132,7 @@ static noinline void safe_update_entry_locked(
         return;
     }
 
-    barrier_data();   /* 以下 buf 已可信，防止编译器把检查提到前面 */
+    barrier();   /* 以下 buf 已可信 */
 
     /* ===== 以下为原 update_entry_locked 逻辑 ===== */
     id_cnt = buf->cnt;
@@ -178,18 +166,15 @@ static noinline void safe_update_entry_locked(
         buf->entrys[i].id[ID_PID]  = task_pid_nr(p);
         buf->entrys[i].id[ID_TGID] = task_tgid_nr(p);
 
-        /* PID 名字：原逻辑用 query_pid_name(p, ...)，等价于拷 p->comm */
         strncpy(buf->entrys[i].name[ID_PID], p->comm, TASK_COMM_LEN - 1);
         buf->entrys[i].name[ID_PID][TASK_COMM_LEN - 1] = '\0';
 
         /*
          * TGID 名字（核心修复）：
-         * 原逻辑：
-         *   task = find_task_by_vpid(tgid);       ← 跨 namespace 返回 NULL
-         *   strncpy(name, task->comm, ...);       ← 解引用 NULL 崩溃
-         *
+         * 原逻辑 find_task_by_vpid(tgid) 在跨兄弟 namespace 时返回 NULL，
+         * strncpy(name, task->comm) 解引用 NULL 崩溃。
          * 修复：tgid 的 comm 就是进程组 leader 的 comm，
-         *       直接沿 p->group_leader 拿，绕过 namespace 翻译。
+         *       直接沿 p->group_leader 拿。
          */
         rcu_read_lock();
         leader = rcu_dereference(p->group_leader);
@@ -198,7 +183,6 @@ static noinline void safe_update_entry_locked(
                     leader->comm, TASK_COMM_LEN - 1);
             buf->entrys[i].name[ID_TGID][TASK_COMM_LEN - 1] = '\0';
         } else {
-            /* 极端兜底：group_leader 为空（正常不会发生） */
             atomic64_inc(&stat_null_leader);
             strncpy(buf->entrys[i].name[ID_TGID],
                     p->comm, TASK_COMM_LEN - 1);
@@ -213,7 +197,7 @@ static noinline void safe_update_entry_locked(
 }
 
 /* =========================================================
- * kprobe pre_handler：接管原函数，执行安全实现后跳过原函数
+ * kprobe pre_handler：接管原函数
  * ARM64 ABI: x0=uid x1=p x2=cputime x3=state x4=buf x5=type
  * ========================================================= */
 static int midas_pre_handler(struct kprobe *kp, struct pt_regs *regs)
@@ -226,12 +210,7 @@ static int midas_pre_handler(struct kprobe *kp, struct pt_regs *regs)
         (struct cpu_mmap_data *)regs->regs[4],
         (unsigned int)regs->regs[5]);
 
-    /*
-     * 跳过原函数：PC = LR (x30)。
-     * 断点打在函数入口首指令，序言（stp x29, x30, [sp, #-...]!）
-     * 尚未执行，SP/LR 均为调用者状态，跳到 LR 等价于函数立即返回。
-     * 原函数的参数校验/namespace bug 都不会再执行。
-     */
+    /* 跳过原函数：断点在入口首指令，序言未执行，PC=LR 等价于立即返回 */
     regs->pc = regs->regs[30];
     return 1;
 }
@@ -239,12 +218,8 @@ static int midas_pre_handler(struct kprobe *kp, struct pt_regs *regs)
 static struct kprobe kp_update __used;
 static bool hooked;
 
-/* =========================================================
- * 模块初始化
- * ========================================================= */
 static int __init midas_fix_init(void)
 {
-    /* 崩溃栈里的实际符号名优先，其次用户源码里的名字 */
     static const char *names[] = {
         "update_or_create_entry_locked",
         "update_entry_locked",
@@ -282,12 +257,12 @@ static void __exit midas_fix_exit(void)
 
     pr_fix("stats: calls=%lld bad_p=%lld bad_buf=%lld bad_type=%lld "
            "bad_state=%lld null_leader=%lld\n",
-           atomic64_read(&stat_calls),
-           atomic64_read(&stat_bad_p),
-           atomic64_read(&stat_bad_buf),
-           atomic64_read(&stat_bad_type),
-           atomic64_read(&stat_bad_state),
-           atomic64_read(&stat_null_leader));
+           (long long)atomic64_read(&stat_calls),
+           (long long)atomic64_read(&stat_bad_p),
+           (long long)atomic64_read(&stat_bad_buf),
+           (long long)atomic64_read(&stat_bad_type),
+           (long long)atomic64_read(&stat_bad_state),
+           (long long)atomic64_read(&stat_null_leader));
 
     if (READ_ONCE(first_bad_buf_addr))
         pr_fix("first bad buf=0x%lx\n", READ_ONCE(first_bad_buf_addr));
