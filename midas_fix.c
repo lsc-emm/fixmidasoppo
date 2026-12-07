@@ -3,8 +3,7 @@
 #include <linux/init.h>
 #include <linux/kprobes.h>
 #include <linux/slab.h>
-#include <linux/percpu.h>
-#include <asm/local.h>
+#include <linux/atomic.h>
 
 static char *modname = "oplus_bsp_midas";
 module_param(modname, charp, 0644);
@@ -29,19 +28,15 @@ static int get_kln_addr(void)
 static int __init midas_fix_init(void)
 {
     struct module *mod;
-    int cpu, ret;
+    int ret;
 
-    // 必须先获取 kallsyms_lookup_name 地址
     ret = get_kln_addr();
-    if (ret)
-        return ret;
+    if (ret) return ret;
 
     mutex_lock(&module_mutex);
 
-    // 使用动态地址查找目标模块结构体
     mod = (struct module *)kallsyms_lookup_name_p(modname);
     if (!mod) {
-        // 兜底：再用 find_module 试一次
         mod = find_module(modname);
     }
     if (!mod) {
@@ -53,18 +48,12 @@ static int __init midas_fix_init(void)
     pr_info("midas_fix: Target %s, refcnt before: %u\n",
             modname, module_refcount(mod));
 
-    // 5.10 无 BTF 环境：清零每个 CPU 的引用计数
-    // mod->ref 是 struct module_ref 的 per-CPU 数组，
-    // 需要先取到 struct module_ref *，再清零其 count 成员
-    for_each_possible_cpu(cpu) {
-        struct module_ref *ref = per_cpu_ptr(mod->ref, cpu);
-        local_set(&ref->count, 0);
-    }
+    // Android GKI 5.10 使用单一的 atomic_t refcnt，直接清零即可
+    atomic_set(&mod->refcnt, 0);
 
     pr_info("midas_fix: refcnt after reset: %u\n", module_refcount(mod));
 
     mutex_unlock(&module_mutex);
-
     return 0;
 }
 
@@ -78,4 +67,4 @@ module_exit(midas_fix_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Kernel Helper");
-MODULE_DESCRIPTION("Force reset oplus_bsp_midas refcount for Android 5.10 (no BTF)");
+MODULE_DESCRIPTION("Force reset oplus_bsp_midas refcount for Android 5.10 GKI");
